@@ -29,7 +29,7 @@ from watcher import (
     compute_msg_id,
     get_last_message_bubble,
     has_image,
-    screenshot_last_image,
+    download_last_image
 )
 
 from extractor import extract_urls_from_text, replace_urls_in_text, format_old_price_with_strikethrough
@@ -197,7 +197,7 @@ async def process_new_message(
             # 🚀 Paralelizar: baixar ML E screenshot simultaneamente com timeout
             tasks = [
                 asyncio.create_task(download_product_image(page_m, product_url, DOWNLOAD_DIR)),
-                asyncio.create_task(screenshot_last_image(page_w, DOWNLOAD_DIR)),
+                asyncio.create_task(download_last_image(page_w, DOWNLOAD_DIR)),
             ]
             done, pending = await asyncio.wait(tasks, timeout=8, return_when=asyncio.FIRST_COMPLETED)
             
@@ -213,7 +213,7 @@ async def process_new_message(
 
         if not img_path:
             logger.warning("   ⚠️ Falhou em ambas, tentando screenshot direto...")
-            img_path = await screenshot_last_image(page_w, DOWNLOAD_DIR)
+            img_path = await download_last_image(page_w, DOWNLOAD_DIR)
 
         if img_path:
             logger.info(f"   ✓ Imagem salva: {img_path}")
