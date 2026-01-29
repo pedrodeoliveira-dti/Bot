@@ -1,17 +1,17 @@
-# main.py
-
 import asyncio
 import traceback
 import random
 import os
 import logging
 import re
+import json
 from datetime import datetime
 from pathlib import Path
 
 from playwright.async_api import async_playwright
 
 from config import (
+    BUBBLE_REFRESH_DELAY,
     CHANNEL_PAIRS,
     DOWNLOAD_DIR,
     MELI_AFFILIATE_TAG,
@@ -21,6 +21,13 @@ from config import (
     SUPERHERO_EMOJI,
     GATILHOS,
     GATILHO_CHANCE,
+    POLL_SECONDS,
+    RESTART_EVERY_CYCLES,
+    CYCLE_TIMEOUT_SECONDS,
+    SLEEP_GRANULARITY_SECONDS,
+    NIGHT_MODE_ENABLED,
+    NIGHT_START_HOUR,
+    NIGHT_END_HOUR,
 )
 
 from watcher import (
@@ -29,387 +36,289 @@ from watcher import (
     compute_msg_id,
     get_last_message_bubble,
     has_image,
-    download_last_image
+    download_last_image,
 )
 
-from extractor import extract_urls_from_text, replace_urls_in_text, format_old_price_with_strikethrough
-from affiliate import generate_affiliate_link, download_product_image
-from sender_whatsapp import send_text_message, send_image_with_caption
-from storage import load_last_seen, save_last_seen
+from extractor import (
+    extract_urls_from_text,
+    replace_urls_in_text,
+    format_old_price_with_strikethrough,
+)
 
-# ====================================
-# 🔥 SISTEMA DE LOGS ESTRUTURADO
-# ====================================
+from affiliate import generate_affiliate_link
+from sender_tiktok import TikTokSender
+
+# ================== LOG ==================
 def setup_logger():
-    """Configura sistema de logs em arquivo + console"""
-    log_dir = Path("./logs")
+    log_dir = Path("logs")
     log_dir.mkdir(exist_ok=True)
-
-    log_file = log_dir / f"bot_{datetime.now().strftime('%Y%m%d')}.log"
+    log_file = log_dir / f"bot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 
     logger = logging.getLogger("BotAfiliados")
     logger.setLevel(logging.INFO)
-
-    if logger.hasHandlers():
-        logger.handlers.clear()
+    logger.handlers.clear()
 
     formatter = logging.Formatter(
         "%(asctime)s [%(levelname)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
     )
 
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
-    file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
+    fh = logging.FileHandler(log_file, encoding="utf-8")
+    ch = logging.StreamHandler()
 
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.INFO)
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
+    fh.setFormatter(formatter)
+    ch.setFormatter(formatter)
 
-    logger.info(f"✅ Sistema de logs iniciado: {log_file}")
+    logger.addHandler(fh)
+    logger.addHandler(ch)
+
+    logger.info(f"✅ Logs iniciados: {log_file}")
     return logger
 
 
 logger = setup_logger()
 
+# ================== LAST SEEN ==================
+LAST_SEEN_DIR = Path("last_seen")
+LAST_SEEN_DIR.mkdir(exist_ok=True)
 
-# ====================================
-# 🔥 PROCESSAMENTO DE TEXTO COM GATILHOS
-# ====================================
+
+def _last_seen_file(source_group: str) -> Path:
+    safe = re.sub(r"[^\w\-_.]", "_", source_group)
+    return LAST_SEEN_DIR / f"{safe}.json"
+
+
+def load_last_seen(source_group: str) -> str | None:
+    file = _last_seen_file(source_group)
+    if not file.exists():
+        return None
+    try:
+        with open(file, "r", encoding="utf-8") as f:
+            return json.load(f).get("msg_id")
+    except Exception as e:
+        logger.warning(f"⚠️ Erro load_last_seen ({source_group}): {e}")
+        return None
+
+
+def save_last_seen(msg_id: str, source_group: str, preview: str = ""):
+    file = _last_seen_file(source_group)
+    payload = {
+        "msg_id": msg_id,
+        "preview": preview[:100],
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        with open(file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=4, ensure_ascii=False)
+        logger.info(f"💾 Last_seen salvo: {source_group}")
+    except Exception as e:
+        logger.error(f"❌ Erro save_last_seen ({source_group}): {e}")
+
+
+# ================== EXCEPTIONS ==================
+class RestartRequested(Exception):
+    pass
+
+
+# ================== UTILS ==================
+async def chunked_sleep(total: int, chunk: int, label: str = ""):
+    remaining = total
+    while remaining > 0:
+        step = min(chunk, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+        if remaining and label:
+            logger.info(f"⏳ {label}: {remaining}s restantes")
+
+
 def process_text_enhancements(text: str) -> str:
-    """Remove emoji indesejado e adiciona gatilho aleatório (20% chance)"""
     if not text:
         return text
 
-    original_len = len(text)
-    text = text.replace(SUPERHERO_EMOJI, "").strip()
+    text = re.sub(r"🦸[\u200d\ufe0f♂️♀️🏻-🏿]*", "", text)
+    text = re.sub(r"[\u200d\ufe0f🏻-🏿]+", "", text)
 
-    if len(text) < original_len:
-        logger.info(f"   🧹 Removido emoji {SUPERHERO_EMOJI}")
+    text = "\n".join(" ".join(l.split()) for l in text.split("\n"))
 
     if random.random() < GATILHO_CHANCE:
         gatilho = random.choice(GATILHOS)
         text = f"{gatilho}\n\n{text}"
-        logger.info(f"   🎯 Gatilho adicionado: {gatilho}")
+        logger.info(f"✨ Gatilho aplicado: {gatilho}")
 
     return text
 
 
-async def wait_whatsapp_logged(page_w):
-    logger.info(">> Aguardando WhatsApp logado...")
-    await page_w.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
-    await page_w.wait_for_selector(
-        "div[contenteditable='true'][data-tab]", timeout=240000
-    )
-    logger.info(">> WhatsApp pronto ✓")
+def filter_meli_sec_urls(urls: list[str]) -> list[str]:
+    pat = re.compile(r"mercadolivre\..*?/sec/", re.I)
+    return [u for u in urls if u and pat.search(u)]
 
 
-def _filter_meli_sec(urls: list[str]) -> list[str]:
-    """Filtra apenas links /sec/ do Mercado Livre (otimizado com regex)"""
-    if not urls:
-        return []
-    meli_sec_pattern = re.compile(r'mercadolivre.*?/sec/', re.IGNORECASE)
-    return [u for u in urls if u and meli_sec_pattern.search(u)]
-
-
-def _cleanup_temp_images(download_dir: str):
-    """Remove imagens temporárias antigas"""
+def cleanup_temp_images(download_dir: str):
     try:
-        temp_dir = Path(download_dir)
-        if not temp_dir.exists():
-            return
-
-        for img_file in temp_dir.glob("*.jpg"):
-            try:
-                img_file.unlink()
-                logger.debug(f"   🗑️ Imagem temporária deletada: {img_file.name}")
-            except Exception as e:
-                logger.warning(f"   ⚠️ Erro ao deletar {img_file.name}: {e}")
+        for img in Path(download_dir).glob("*.jpg"):
+            img.unlink(missing_ok=True)
+        logger.info("🗑️ Cleanup imagens temporárias")
     except Exception as e:
-        logger.warning(f"   ⚠️ Erro ao limpar imagens temporárias: {e}")
+        logger.warning(f"⚠️ Cleanup erro: {e}")
 
 
+async def wait_for_day_time():
+    if not NIGHT_MODE_ENABLED:
+        return
+
+    while True:
+        h = datetime.now().hour
+        night = (
+            NIGHT_START_HOUR <= h < NIGHT_END_HOUR
+            if NIGHT_START_HOUR < NIGHT_END_HOUR
+            else h >= NIGHT_START_HOUR or h < NIGHT_END_HOUR
+        )
+        if not night:
+            return
+        logger.info("😴 Modo noturno ativo — aguardando...")
+        await asyncio.sleep(300)
+
+
+# ================== CORE ==================
 async def process_new_message(
     page_w,
     page_m,
-    text: str,
-    hrefs: list[str],
-    source_name: str,
-    target_name: str,
-) -> bool:
-    """Processa mensagem nova: gera afiliado, aplica gatilhos e envia"""
-
-    urls = hrefs[:] if hrefs else []
-    if not urls:
-        urls = extract_urls_from_text(text)
-
-    meli_urls = _filter_meli_sec(urls)
-
-    if not meli_urls:
-        logger.warning(
-            f"⚠️ [{source_name}] Mensagem sem link /sec/ do Mercado Livre - ignorando"
-        )
+    text,
+    hrefs,
+    source_name,
+    target_name,
+    description,
+    tiktok_sender: TikTokSender,
+):
+    bubble = await get_last_message_bubble(page_w)
+    if not await has_image(bubble):
+        logger.info("⚠️ Sem imagem — ignorando")
         return True
 
-    mapping: dict[str, str] = {}
-    product_url = None
+    urls = hrefs or extract_urls_from_text(text)
+    meli_urls = filter_meli_sec_urls(urls)
+    if not meli_urls:
+        logger.info("⚠️ Sem link ML /sec/")
+        return True
 
+    mapping = {}
     for u in meli_urls[:3]:
-        logger.info(f">> [{source_name}] Gerando link afiliado para: {u[:60]}...")
-        new_u, prod_url = await generate_affiliate_link(
-            page_m, u, MELI_AFFILIATE_TAG
-        )
+        new_u, _ = await generate_affiliate_link(page_m, u, MELI_AFFILIATE_TAG)
         if new_u:
             mapping[u] = new_u
-            product_url = prod_url
-            logger.info(f"   ✅ Link afiliado gerado: {new_u}")
             break
 
     if not mapping:
-        logger.error(
-            f"❌ [{source_name}] Falha ao gerar link afiliado - mensagem NÃO será enviada"
-        )
         return False
 
-    enhanced_text = process_text_enhancements(text)
-    new_text = replace_urls_in_text(enhanced_text, mapping)
+    from config import TIKTOK_CAPTION_TEMPLATE, MY_GROUP_LINK
 
-    new_text = format_old_price_with_strikethrough(new_text)
+    ml_link = list(mapping.values())[0]
 
-    logger.info(
-        f">> [{source_name}] Texto processado: {len(text)} → {len(new_text)} chars"
+    final_text = TIKTOK_CAPTION_TEMPLATE.format(
+        ml_link=ml_link,
+        group_link=MY_GROUP_LINK,
     )
 
-    if not new_text or len(new_text.strip()) == 0:
-        logger.error(f"❌ [{source_name}] Texto vazio após processamento!")
-        new_text = text
 
-    bubble = await get_last_message_bubble(page_w)
-    img_path = None
+    img_path = await download_last_image(page_w, DOWNLOAD_DIR)
+    if not img_path:
+        return False
 
-    if await has_image(bubble):
-        logger.info(f">> [{source_name}] Mensagem tem IMAGEM")
+    loop = asyncio.get_running_loop()
+    ok = await loop.run_in_executor(
+        None, tiktok_sender.publicar_imagem, img_path, final_text
+    )
 
-        if product_url:
-            logger.info(f"   → Tentando baixar de: {product_url[:60]}...")
-            # 🚀 Paralelizar: baixar ML E screenshot simultaneamente com timeout
-            tasks = [
-                asyncio.create_task(download_product_image(page_m, product_url, DOWNLOAD_DIR)),
-                asyncio.create_task(download_last_image(page_w, DOWNLOAD_DIR)),
-            ]
-            done, pending = await asyncio.wait(tasks, timeout=8, return_when=asyncio.FIRST_COMPLETED)
-            
-            for task in done:
-                result = await task
-                if result:
-                    img_path = result
-                    break
-            
-            # Cancelar tasks pendentes
-            for task in pending:
-                task.cancel()
-
-        if not img_path:
-            logger.warning("   ⚠️ Falhou em ambas, tentando screenshot direto...")
-            img_path = await download_last_image(page_w, DOWNLOAD_DIR)
-
-        if img_path:
-            logger.info(f"   ✓ Imagem salva: {img_path}")
-
-    await page_w.bring_to_front()
-    await page_w.wait_for_timeout(300)  # ⚡ Reduzido de 800ms
-
-    logger.info(f">> [{source_name}] Enviando para: {target_name}")
-    ok = False
-
-    if img_path and new_text.strip():
-        ok = await send_image_with_caption(page_w, target_name, img_path, new_text, target_group=target_name)
-        if not ok:
-            logger.warning("   ⚠️ Falhou enviar imagem, tentando só texto...")
-            ok = await send_text_message(page_w, target_name, new_text, target_group=target_name)
-    elif new_text.strip():
-        ok = await send_text_message(page_w, target_name, new_text, target_group=target_name)
-    else:
-        logger.error(f"❌ [{source_name}] Sem conteúdo para enviar!")
-        ok = False
-
-    if img_path and os.path.exists(img_path):
-        try:
-            os.remove(img_path)
-            logger.info(
-                f"   🗑️ Imagem temporária deletada: {Path(img_path).name}"
-            )
-        except Exception as e:
-            logger.warning(f"   ⚠️ Erro ao deletar imagem: {e}")
-
-    if ok:
-        logger.info(
-            f"✅ [{source_name}] Enviado com sucesso para [{target_name}]!"
-        )
-    else:
-        logger.error(
-            f"❌ [{source_name}] Falhou ao enviar para [{target_name}]"
-        )
+    if os.path.exists(img_path):
+        os.remove(img_path)
 
     return ok
 
 
 async def monitoring_loop(page_w, page_m):
-    """
-    🔥 Monitora múltiplos grupos em ROUND-ROBIN 3x3 (Source → Target pareado)
-    """
+    tiktok_sender = TikTokSender()
+    tiktok_sender.iniciar_navegador()
+    if not tiktok_sender.is_logged_in:
+        tiktok_sender.fazer_login_manual()
 
-    last_seen_dict = {}
+    last_seen = {g: load_last_seen(g) for g, _, _ in CHANNEL_PAIRS}
+    cycle = 0
 
-    logger.info("\n" + "=" * 80)
-    logger.info("🤖 BOT INICIADO - Round-Robin 3x3 (Source → Target Pareado)")
-    logger.info("=" * 80)
+    async def check_sources():
+        for g, t, desc in CHANNEL_PAIRS:
+            await open_chat(page_w, g)
+            await page_w.wait_for_timeout(BUBBLE_REFRESH_DELAY * 1000)
 
-    for source_group, target_group, description in CHANNEL_PAIRS:
-        last_seen_dict[source_group] = load_last_seen(source_group)
+            text, hrefs = await extract_last_message_text_and_urls(page_w)
+            if not text and not hrefs:
+                continue
 
-        logger.info(f"📍 {description}")
-        logger.info(f"   Source: {source_group}")
-        logger.info(f"   Target: {target_group}")
+            msg_id = compute_msg_id(text, hrefs)
+            if last_seen[g] == msg_id:
+                continue
 
-        if last_seen_dict[source_group]:
-            logger.info(
-                f"   Último ID: {last_seen_dict[source_group][:16]}..."
+            ok = await process_new_message(
+                page_w, page_m, text, hrefs, g, t, desc, tiktok_sender
             )
-        else:
-            logger.info("   Último ID: nenhum (primeira execução)")
-
-    logger.info(f"⏱️ Ciclo: Verificar todos os grupos uma vez, depois pausar 5 minutos")
-    logger.info("💾 Estado: state_last_seen.txt")
-    logger.info("=" * 80 + "\n")
+            if ok:
+                last_seen[g] = msg_id
+                save_last_seen(msg_id, g, text[:50])
 
     while True:
-        try:
-            # ✅ Verificar TODOS os grupos uma vez
-            for source_group, target_group, description in CHANNEL_PAIRS:
-                try:
-                    logger.info(f"\n🔍 [{description}] Verificando: {source_group}...")
+        cycle += 1
+        await wait_for_day_time()
+        await asyncio.wait_for(check_sources(), timeout=CYCLE_TIMEOUT_SECONDS)
 
-                    await open_chat(page_w, source_group)
-                    await page_w.wait_for_timeout(300)
+        if RESTART_EVERY_CYCLES and cycle % RESTART_EVERY_CYCLES == 0:
+            raise RestartRequested()
 
-                    text, hrefs = await extract_last_message_text_and_urls(page_w)
-
-                    if text or hrefs:
-                        msg_id = compute_msg_id(text, hrefs)
-
-                        if msg_id != last_seen_dict.get(source_group):
-                            logger.info("\n" + "─" * 70)
-                            logger.info(
-                                f"📨 [{source_group}] NOVA MENSAGEM DETECTADA!"
-                            )
-                            logger.info("─" * 70)
-                            logger.info(f"ID atual: {msg_id[:16]}...")
-
-                            if last_seen_dict.get(source_group):
-                                logger.info(
-                                    f"ID anterior: {last_seen_dict[source_group][:16]}..."
-                                )
-                            else:
-                                logger.info("ID anterior: nenhum")
-
-                            preview = text[:100] if text else ""
-                            if len(text) > 100:
-                                preview += "..."
-                            logger.info(f"Texto ({len(text)} chars): {preview}")
-
-                            ok = await process_new_message(
-                                page_w,
-                                page_m,
-                                text,
-                                hrefs,
-                                source_group,
-                                target_group,
-                            )
-
-                            if ok:
-                                last_seen_dict[source_group] = msg_id
-                                preview_short = text[:50] if text else ""
-                                save_last_seen(msg_id, source_group, preview_short)
-                                logger.info(
-                                    f"✅ [{source_group}] ID salvo - mensagem NÃO será reprocessada"
-                                )
-                            else:
-                                logger.warning(
-                                    f"⚠️ [{source_group}] Mensagem não enviada - ID NÃO foi salvo (tentará novamente)"
-                                )
-                        else:
-                            logger.info("   ✓ Sem novas mensagens (ID já processado)")
-                    else:
-                        logger.info("   ✓ Sem mensagens no grupo")
-
-                except Exception as e:
-                    logger.error(f"❌ Erro ao verificar {source_group}: {e}")
-                    logger.error(traceback.format_exc())
-
-            # ⏸️ PAUSA DE 3 MINUTOS após verificar todos os grupos
-            logger.info("\n" + "=" * 80)
-            logger.info("⏸️ Ciclo completo! Pausando por 3 minutos...")
-            logger.info("=" * 80 + "\n")
-            await asyncio.sleep(180)  # 3 minutos = 180 segundos
-
-        except Exception as e:
-            logger.error(f"❌ Erro no loop principal: {e}")
-            logger.error(traceback.format_exc())
-            await asyncio.sleep(60)  # Espera 1 minuto antes de retry
-            logger.error(traceback.format_exc())
-            await asyncio.sleep(60)  # Espera 1 minuto antes de retry em caso de erro fatal
+        await chunked_sleep(POLL_SECONDS, SLEEP_GRANULARITY_SECONDS, "Pausa")
 
 
+# ================== RUN ==================
 async def run():
-    logger.info(">> Iniciando bot...")
-
-    _cleanup_temp_images(DOWNLOAD_DIR)
+    cleanup_temp_images(DOWNLOAD_DIR)
 
     async with async_playwright() as p:
-        ctx = await p.chromium.launch_persistent_context(
-            CHROME_USER_DATA_DIR,
-            channel="chrome",
-            headless=HEADLESS,  # True = invisível, False = visível
-            args=[
-                f"--profile-directory={CHROME_PROFILE_DIR_NAME}",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-dev-shm-usage",  # Fix para crashes
-                "--no-sandbox",  # Required para alguns servidores
-                "--disable-setuid-sandbox",
-                "--disable-web-security",
-                "--disable-features=IsolateOrigins,site-per-process",
-                "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            ],
-            ignore_default_args=["--enable-automation"],  # Hide automation flag
-        )
+        while True:
+            try:
+                ctx = await p.chromium.launch_persistent_context(
+                    CHROME_USER_DATA_DIR,
+                    channel="chrome",
+                    headless=HEADLESS,
+                    args=[
+                        f"--profile-directory={CHROME_PROFILE_DIR_NAME}",
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                    ],
+                    ignore_default_args=["--enable-automation"],
+                )
 
-        page_w = ctx.pages[0] if ctx.pages else await ctx.new_page()
-        await wait_whatsapp_logged(page_w)
+                page_w = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                await page_w.goto("https://web.whatsapp.com")
+                await page_w.wait_for_selector(
+                    'div[contenteditable="true"][data-tab]', timeout=240000
+                )
 
-        page_m = await ctx.new_page()
-        try:
-            await page_m.goto(
-                "https://www.mercadolivre.com.br/afiliados",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
-            logger.info("✅ Mercado Livre logado")
-        except Exception as e:
-            logger.warning(
-                f"⚠️ Erro ao abrir ML (login pode ser necessário): {e}"
-            )
+                page_m = await ctx.new_page()
+                await page_m.goto("https://www.mercadolivre.com.br/afiliados")
 
-        await monitoring_loop(page_w, page_m)
+                await monitoring_loop(page_w, page_m)
+
+            except RestartRequested:
+                logger.warning("♻️ Reiniciando contexto...")
+            except KeyboardInterrupt:
+                break
+            except Exception:
+                logger.critical(traceback.format_exc())
+                await asyncio.sleep(15)
+            finally:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(run())
-    except KeyboardInterrupt:
-        logger.info("\n>> Bot interrompido pelo usuário (Ctrl+C)")
-    except Exception as e:
-        logger.critical(f"\n❌ ERRO FATAL: {e}")
-        logger.critical(traceback.format_exc())
+    asyncio.run(run())
